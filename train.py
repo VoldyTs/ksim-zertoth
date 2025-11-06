@@ -1194,6 +1194,24 @@ class ZbotWalkingTaskConfig(ksim.PPOConfig):
         help="If True, holds the robot in its initial pose without running the policy for inspection.",
     )
 
+    # Wave/debugging mode: hold still and periodically wave a single joint
+    wave_mode: bool = xax.field(
+        value=False,
+        help="If True, hold the robot in the reference pose and oscillate one joint (wave).",
+    )
+    wave_joint_name: str = xax.field(
+        value="right_shoulder_yaw",
+        help="Name of the joint to oscillate when wave_mode=True (must match a joint in JOINT_BIASES).",
+    )
+    wave_amplitude_deg: float = xax.field(
+        value=20.0,
+        help="Amplitude of the wave in degrees (peak).",
+    )
+    wave_frequency_hz: float = xax.field(
+        value=1.0,
+        help="Frequency of the wave in Hz.",
+    )
+
     # Robot selection
     robot: str = xax.field(
         value="zeroth",
@@ -2007,14 +2025,38 @@ class ZbotWalkingTask(ksim.PPOTask[ZbotWalkingTaskConfig]):
         argmax: bool,
     ) -> ksim.Action:
         # If inspect_start is enabled, return the reference pose from JOINT_BIASES
-        if self.config.inspect_start:
+        # Also if wave_mode is enabled, return the reference pose but add a sinusoidal
+        # offset to the configured joint so the robot "waves" while otherwise staying still.
+        if self.config.inspect_start or self.config.wave_mode:
             reference_pose = jnp.array([v for _, v, _ in JOINT_BIASES])
+
+            if self.config.wave_mode:
+                # find joint index in JOINT_BIASES; fallback to index 0 if not found
+                try:
+                    wave_idx = next(i for i, (n, _, _) in enumerate(JOINT_BIASES) if n == self.config.wave_joint_name)
+                except StopIteration:
+                    wave_idx = 0
+
+                # try to read simulation time from physics_state
+                t = 0.0
+                try:
+                    t = float(physics_state.data.time)  # typical mujoco data.time
+                except Exception:
+                    t = float(getattr(physics_state, "time", 0.0))
+
+                amp_rad = math.radians(self.config.wave_amplitude_deg)
+                offset = amp_rad * math.sin(2.0 * math.pi * float(self.config.wave_frequency_hz) * t)
+
+                # apply offset to the joint in a JAX-friendly way
+                reference_pose = reference_pose.at[wave_idx].set(reference_pose[wave_idx] + offset)
+
             actor_carry_in, critic_carry_in = model_carry
             return ksim.Action(
                 action=reference_pose,
                 carry=model_carry,
             )
 
+        # Normal sampling from the actor policy
         actor_carry_in, critic_carry_in = model_carry
         rng, actor_rng = jax.random.split(rng)
         action_dist_j, actor_carry = self.run_actor(
